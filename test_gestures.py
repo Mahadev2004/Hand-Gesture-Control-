@@ -1,0 +1,271 @@
+import unittest
+from unittest.mock import Mock
+from swipes import Swipe, pose, ACTIONS
+from actions import shortcut, KEYS
+
+
+def hand(count, x=.5, y=.6):
+    p=[(x,y)]*21
+    for j in range(4):
+        dx=x+(j-1.5)*.03
+        f=5+4*j
+        p[f:f+4]=[(dx,y-.12),(dx,y-.17),(dx,y-.20),(dx,y-.25)] if j<count else [
+            (dx,y-.12),(dx,y-.15),(dx,y-.12),(dx,y-.08)]
+    return p
+
+
+def run(count,dx,dy,detector=None,t0=0):
+    d=detector or Swipe()
+    out=[]
+    for i,u in enumerate([0,0,0,0,.12,.3,.58,.81,1,1.1]):
+        cmd=d.feed(pose(hand(count,.5+u*dx,.6+u*dy)),t0+i*.065)
+        if cmd: out.append(cmd)
+    return out
+
+
+class AirTests(unittest.TestCase):
+    def test_all_directions(self):
+        for n in (2,3,4):
+            for direction,dx,dy in [('left',-.25,0),('right',.25,0),('up',0,-.25),('down',0,.25)]:
+                with self.subTest(n=n,direction=direction):
+                    self.assertEqual(run(n,dx,dy),[ACTIONS[n][direction]])
+
+    def test_no_misfires(self):
+        for n in (0,1,2,3,4):
+            for dx,dy in [(0,0),(.03,.01),(.22,.22),(-.25,.19)]:
+                self.assertEqual(run(n,dx,dy),[])
+        self.assertEqual(run(1,.25,0),[])
+        self.assertIsNone(pose([(0,0)]*21))
+        self.assertIsNone(pose([]))
+
+    def test_rearm(self):
+        detector=Swipe()
+        self.assertEqual(run(3,0,.25,detector),['screenshot'])
+        self.assertEqual(run(3,0,-.25,detector,1.5),[])
+        for t in (2.2,2.3,2.4):
+            detector.feed(None,t)
+        self.assertEqual(run(3,0,-.25,detector,2.5),['screenshot'])
+
+    def test_jump_or_unstable(self):
+        d=Swipe()
+        for i in range(9):
+            self.assertIsNone(d.feed((2+i%3,.4+.04*i,.6,.12),i*.06))
+        self.assertIsNone(d.feed((3,.8,.6,.12),1.2))
+        self.assertIsNone(d.feed((3,.2,.6,.12),1.3))
+
+    def test_keys(self):
+        api=Mock()
+        api.GetAsyncKeyState.return_value=0
+        for name,keys in KEYS.items():
+            api.reset_mock()
+            self.assertTrue(shortcut(name,api))
+            events=[c.args for c in api.keybd_event.call_args_list]
+            self.assertEqual([x[0] for x in events],list(keys+keys[::-1]))
+            self.assertTrue(all(x[2]&2 for x in events[len(keys):]))
+        api.reset_mock()
+        api.GetAsyncKeyState.return_value=0x8000
+        self.assertFalse(shortcut('next window',api))
+        api.keybd_event.assert_not_called()
+
+    def test_scroll(self):
+        api=Mock()
+        api.GetAsyncKeyState.return_value=0
+        shortcut('scroll up',api)
+        shortcut('scroll down',api)
+        self.assertEqual([x.args[3] for x in api.mouse_event.call_args_list],[360,-360])
+
+    def test_modifier_cleanup(self):
+        api=Mock()
+        api.GetAsyncKeyState.return_value=0
+        api.keybd_event.side_effect=[None,RuntimeError('unavailable'),None]
+        with self.assertRaises(RuntimeError):
+            shortcut('next window',api)
+        self.assertEqual(api.keybd_event.call_args.args,(0x12,0,2,0))
+
+
+class HandMouseTests(unittest.TestCase):
+    def setUp(self):
+        from gestures import HandMouse,Pointer
+        self.mouse=HandMouse()
+        self.api=Mock()
+        self.api.GetSystemMetrics.side_effect=[1001,801]*40
+        self.pointer=Pointer(self.api)
+        self.now=0
+
+    def frame(self,points):
+        self.now+=.04
+        msg=self.mouse.feed(points,1,self.now)
+        if msg:self.pointer.apply(msg)
+        return msg
+
+    def test_cursor_and_drag(self):
+        self.frame(hand(1))
+        self.assertEqual(self.api.SetCursorPos.call_args.args,((455,280),))
+        points=hand(1,.6)
+        self.frame(points)
+        self.assertEqual(self.api.SetCursorPos.call_args.args,((475,280),))
+        points[4]=points[8]
+        self.assertIsNone(self.frame(points))
+        self.assertEqual(self.frame(points),'DOWN')
+        points[4]=points[8]=(.72,.36)
+        self.assertTrue(self.frame(points).startswith('MOVE'))
+        self.assertTrue(self.pointer.down)
+        self.assertEqual(self.frame(hand(1)),'RELEASE')
+        self.assertEqual([call.args[0] for call in self.api.mouse_event.call_args_list],[2,4])
+
+    def test_right_once_per_pinch(self):
+        self.frame(hand(1))
+        points=hand(1)
+        points[4]=points[12]
+        for _ in range(24):self.frame(points)
+        self.assertEqual([call.args[0] for call in self.api.mouse_event.call_args_list],[8,16])
+
+    def test_tracking_loss_and_rearm(self):
+        points=hand(1)
+        self.frame(points)
+        points[4]=points[8]
+        self.frame(points)
+        self.frame(points)
+        self.assertTrue(self.pointer.down)
+        self.frame([])
+        self.frame(points)
+        self.frame(points)
+        self.assertFalse(self.pointer.down)
+        self.pointer.release()
+        self.assertEqual(self.api.mouse_event.call_count,2)
+
+    def test_shortcuts(self):
+        from gestures import HandMouse
+        for count,dx,dy,action in [(4,.25,0,'next window'),(4,-.25,0,'previous window'),
+                    (2,.25,0,'next tab'),(2,-.25,0,'previous tab'),(2,0,-.25,'scroll up'),
+                    (4,0,-.25,'maximize'),(4,0,.25,'minimize')]:
+            self.mouse=HandMouse()
+            events=[]
+            for u in [0,0,0,0,0,.12,.30,.58,.81,1]:
+                msg=self.frame(hand(count,.5+dx*u,.6+dy*u))
+                if msg:events.append(msg)
+            self.assertEqual(events,['DO '+action])
+        self.api.mouse_event.assert_not_called()
+
+    def test_no_unarmed_click_or_invalid_movement(self):
+        for msg in ['DOWN','RIGHT','MOVE nan 1','MOVE -1 0','DOWN']:
+            self.pointer.apply(msg)
+        self.api.mouse_event.assert_not_called()
+        self.api.SetCursorPos.assert_not_called()
+
+
+class AutomaticGestureTests(unittest.TestCase):
+    def setUp(self):
+        from gestures import AutoHands
+        self.auto=AutoHands()
+        self.now=0
+
+    def frame(self,points):
+        self.now+=.04
+        return self.auto.feed(points,1,self.now)
+
+    def point(self):
+        for _ in range(6):event=self.frame(hand(1))
+        self.assertTrue(event.startswith('MOVE '))
+
+    def stroke(self,count,dx,dy):
+        events=[]
+        for u in [0,0,0,0,0,.12,.30,.58,.81,1]:
+            points=hand(count,.5+dx*u,.6+dy*u)
+            if count==5:points[9:17]=hand(0,.5+dx*u,.6+dy*u)[9:17]
+            event=self.frame(points)
+            if event:events.append(event)
+        return events
+
+    def test_switch_both_ways(self):
+        self.point()
+        self.assertEqual(self.stroke(2,.24,0),['RELEASE','DO forward'])
+        self.assertIsNone(self.frame(hand(1)))
+        self.point()
+        self.now+=.7
+        self.point()
+        self.assertEqual(self.stroke(4,-.24,0),['RELEASE','DO desktop left'])
+
+    def test_automatic_actions(self):
+        for count,mapping in {**ACTIONS,5:dict(left='previous tab',right='next tab',up='maximize',down='minimize')}.items():
+            for direction,dx,dy in [('left',-.25,0),('right',.25,0),('up',0,-.25),('down',0,.25)]:
+                self.setUp()
+                self.assertEqual(self.stroke(count,dx,dy),['DO '+mapping[direction]])
+
+    def test_drag_owns_motion(self):
+        self.point()
+        pts=hand(1)
+        pts[4]=pts[8]
+        self.assertIsNone(self.frame(pts))
+        self.assertEqual(self.frame(pts),'DOWN')
+        for i in range(15):
+            pts=hand(4,.5+i*.02)
+            pts[4]=pts[8]
+            self.assertTrue(self.frame(pts).startswith('MOVE '))
+        self.assertEqual(self.frame(hand(4)),'RELEASE')
+        self.assertIsNone(self.frame(hand(1)))
+
+    def test_right_and_loss(self):
+        self.point()
+        pts=hand(1)
+        pts[4]=pts[12]
+        self.assertEqual([self.frame(pts) for _ in range(4)],[None,'RIGHT',None,None])
+        self.assertEqual(self.frame([]),'RELEASE')
+        self.assertIsNone(self.frame(pts))
+        self.point()
+        pts[4]=pts[8]
+        self.frame(pts)
+        self.assertEqual(self.frame(pts),'DOWN')
+        self.now+=.3
+        self.assertEqual(self.frame(pts),'RELEASE')
+
+    def test_brief_and_ambiguous_poses(self):
+        for n in [0,1,1,0,1,2,3,1,1,1,0]:self.assertIsNone(self.frame(hand(n)))
+        self.point()
+        self.assertEqual(self.frame(hand(2)),'RELEASE')
+        pts=hand(1)
+        pts[4]=pts[8]
+        for _ in range(5):self.assertIsNone(self.frame(pts))
+
+
+class StandaloneTests(unittest.TestCase):
+    def test_core_never_emits_input(self):
+        from main import Controls
+        core=Controls('core')
+        def pinch(x):
+            pts=hand(1,x)
+            pts[4]=pts[8]
+            return pts
+        for x in (.4,.5):
+            self.assertIsNone(core.update([('Left',pinch(x))],1,x))
+        self.assertNotEqual(core.yaw,0)
+        for x in (.6,.8):
+            self.assertIsNone(core.update([('Left',pinch(.3)),('Right',pinch(x))],1,x))
+        self.assertGreater(core.zoom,1)
+
+    def test_two_hands_release_drag(self):
+        from main import Controls
+        c=Controls('auto')
+        pts=hand(1)
+        for i in range(6):c.update([('Left',pts)],1,i*.04)
+        pts[4]=pts[8]
+        c.update([('Left',pts)],1,.24)
+        self.assertEqual(c.update([('Left',pts)],1,.28),'DOWN')
+        self.assertEqual(c.update([('Left',pts),('Right',pts)],1,.32),'RELEASE')
+
+    def test_preview_no_desktop(self):
+        from main import preview
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        cv=Mock()
+        frame=Mock(shape=(480,640,3))
+        cv.flip.return_value=frame
+        cv.VideoCapture.return_value.read.return_value=(True,frame)
+        cv.waitKey.return_value=27
+        detector=Mock()
+        detector.detect_for_video.return_value=SimpleNamespace(handedness=[],hand_landmarks=[])
+        with patch('main.Desktop') as backend:
+            preview(cv,Mock(),detector,SimpleNamespace(mode='auto',live=False,camera=0))
+            backend.assert_not_called()
+        cv.VideoCapture.return_value.release.assert_called_once()
+        cv.destroyAllWindows.assert_called_once()

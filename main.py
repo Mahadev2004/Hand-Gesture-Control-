@@ -1,102 +1,177 @@
+"""Local webcam controls. Default to a practice preview without desktop input."""
+import argparse
+import hashlib
+import math
 import os
-os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
-
-import cv2
-import mediapipe as mp
-import pyautogui
+import tempfile
 import time
+import urllib.request
 
 import config
-import gestures
-import actions
+from actions import Desktop
+from gestures import AutoHands, HandMouse
+from orb_hands import OrbHands
+from swipes import Swipe, pose
 
-mp_hands = mp.solutions.hands
-hands = mp_hands.Hands(
-    static_image_mode=False,
-    max_num_hands=1,
-    min_detection_confidence=0.6,
-    min_tracking_confidence=0.6
-)
-draw = mp.solutions.drawing_utils
+WINDOW = "Hand Gesture Control"
+EDGES = [(0,1),(0,5),(5,9),(9,13),(13,17),(17,0)] + [
+    (i,i+1) for i in range(1,21) if i % 4
+]
 
-# Try camera indices
-cap = None
-for idx in [0, 1, 2]:
-    test = cv2.VideoCapture(idx)
-    if test.isOpened():
-        cap = test
-        print(f"Camera opened on index: {idx}")
-        break
-    test.release()
 
-if cap is None:
-    print("ERROR: Could not open any camera (0/1/2). Check Windows camera permissions + close apps using camera.")
-    raise SystemExit(1)
+def model_bytes():
+    path = config.MODEL
+    if path.is_file():
+        data = path.read_bytes()
+    else:
+        print("Downloading MediaPipe hand model for first use...")
+        with urllib.request.urlopen(config.MODEL_URL, timeout=60) as response:
+            data = response.read(config.MODEL_BYTES + 1)
+    if len(data) != config.MODEL_BYTES or hashlib.sha256(data).hexdigest() != config.MODEL_SHA256:
+        raise ValueError(f"Invalid model. Check your network or remove {path} and retry.")
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            tmp.write(data)
+        os.replace(tmp.name, path)
+    return data
 
-screen_w, screen_h = pyautogui.size()
-prev_x, prev_y = 0, 0
-dragging = False
-swipe_start_x = None
-last_right_click_time = 0
 
-while True:
-    success, frame = cap.read()
-    if not success:
-        print("ERROR: Failed to read frame from camera.")
-        break
+class Controls:
+    def __init__(self, mode):
+        self.mode = mode
+        self.tracker = {'auto': AutoHands, 'mouse': HandMouse, 'swipes': Swipe, 'core': OrbHands}[mode]()
+        self.yaw = self.pitch = 0.0
+        self.zoom = 1.0
 
-    frame = cv2.flip(frame, 1)
-    h, w, _ = frame.shape
+    def update(self, hands, aspect, now):
+        if self.mode == 'core':
+            # OrbHands mirrors the original camera coordinates internally.
+            event = self.tracker.update(hands)
+            if event and event[0] == 'SPIN':
+                self.yaw += 5 * event[1]
+                self.pitch += 5 * event[2]
+            elif event and event[0] == 'ZOOM':
+                self.zoom = max(0.4, min(1.8, self.zoom * event[1]))
+            return None
+        points = [((1-x)*aspect,y) for x,y in hands[0][1]] if len(hands)==1 else []
+        if self.mode == 'swipes':
+            action = self.tracker.feed(pose(points), now)
+            return 'DO '+action if action else None
+        return self.tracker.feed(points, aspect, now)
 
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    result = hands.process(rgb)
 
-    if result.multi_hand_landmarks:
-        hand = result.multi_hand_landmarks[0]
-        lm = [(int(p.x * w), int(p.y * h)) for p in hand.landmark]
-        draw.draw_landmarks(frame, hand, mp_hands.HAND_CONNECTIONS)
+def draw_core(cv, frame, controls):
+    h,w = frame.shape[:2]
+    s,c = math.sin(controls.pitch), math.cos(controls.pitch)
+    radius = min(w,h)*0.23*controls.zoom
+    for i in range(-8,9):
+        lat = math.pi*i/18
+        for j in range(36):
+            lon = math.tau*j/36 + controls.yaw
+            x = math.cos(lat)*math.cos(lon)
+            y = math.sin(lat)
+            z = math.cos(lat)*math.sin(lon)
+            depth = y*s + z*c
+            point = (round(w/2+radius*x),round(h/2+radius*(y*c-z*s)))
+            cv.circle(frame,point,3 if depth>0 else 1,(230,round(165+80*depth),65),-1)
 
-        ix, iy = lm[8]
-        mx = int(ix / w * screen_w)
-        my = int(iy / h * screen_h)
 
-        curr_x = prev_x + (mx - prev_x) / config.SCREEN_SMOOTHING
-        curr_y = prev_y + (my - prev_y) / config.SCREEN_SMOOTHING
-        actions.move_mouse(curr_x, curr_y)
-        prev_x, prev_y = curr_x, curr_y
+def camera(cv, index):
+    for i in ([index] if index is not None else [0,1,2]):
+        cap = cv.VideoCapture(i)
+        if cap.isOpened():
+            cap.set(cv.CAP_PROP_BUFFERSIZE,1)
+            return cap
+        cap.release()
+    raise RuntimeError("No working camera. Check camera permissions or try --camera 1.")
 
-        pinch = gestures.is_pinch(lm, config.PINCH_THRESHOLD)
-        right_pinch = gestures.is_right_pinch(lm, config.PINCH_THRESHOLD)
-        now = time.time()
 
-        # Drag with pinch-hold
-        if pinch and not dragging:
-            actions.mouse_down()
-            dragging = True
-        elif not pinch and dragging:
-            actions.mouse_up()
-            dragging = False
+def preview(cv, mp, detector, args):
+    controls = Controls(args.mode)
+    desktop = Desktop() if args.live and args.mode != 'core' else None
+    cap = camera(cv,args.camera)
+    label = 'Ready'
+    previous = 0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                raise RuntimeError("Camera stopped.")
+            stamp = max(previous+1,time.monotonic_ns()//1000000)
+            previous = stamp
+            image = mp.Image(image_format=mp.ImageFormat.SRGB,data=cv.cvtColor(frame,cv.COLOR_BGR2RGB))
+            result = detector.detect_for_video(image,stamp)
+            frame = cv.flip(frame,1)
+            h,w = frame.shape[:2]
+            hands = []
+            for side, hand in zip(result.handedness,result.hand_landmarks):
+                points = [(p.x,p.y) for p in hand]
+                hands.append((side[0].category_name,points))
+                dots = [(round((1-x)*w),round(y*h)) for x,y in points]
+                for a,b in EDGES:
+                    cv.line(frame,dots[a],dots[b],(120,210,100),2)
+                for point in dots:
+                    cv.circle(frame,point,4,(255,225,100),-1)
+            event = controls.update(hands,w/h,stamp/1000)
+            if args.mode == 'core':
+                draw_core(cv,frame,controls)
+                label = 'Pinch to spin | two pinches to zoom'
+            elif event:
+                label = event.removeprefix('DO ')
+                if desktop:
+                    label = desktop.apply(event) or label
+            elif not hands:
+                label = 'Waiting for hand'
+            mode = 'LIVE' if desktop else 'PREVIEW'
+            cv.rectangle(frame,(0,0),(w,66),(28,23,18),-1)
+            for y,text in [(24,f'{mode} / {args.mode}    P: pause or activate    Esc: quit'),(51,label)]:
+                cv.putText(frame,text,(10,y),cv.FONT_HERSHEY_SIMPLEX,.52,(235,245,220),1,cv.LINE_AA)
+            cv.imshow(WINDOW,frame)
+            key = cv.waitKey(1) & 255
+            if key in (27,ord('q')) or cv.getWindowProperty(WINDOW,cv.WND_PROP_VISIBLE)<1:
+                break
+            if desktop and desktop.windows and desktop.api.GetAsyncKeyState(27)&0x8000:
+                break
+            if key in (ord('p'),ord('P')) and args.mode!='core':
+                if desktop:
+                    desktop.release()
+                    desktop = None
+                else:
+                    desktop = Desktop()
+                controls = Controls(args.mode)
+                label = 'Ready'
+    finally:
+        try:
+            if desktop:desktop.release()
+        finally:
+            cap.release()
+            cv.destroyAllWindows()
 
-        # Right click with thumb+middle pinch
-        if right_pinch and (now - last_right_click_time) > config.CLICK_COOLDOWN:
-            actions.right_click()
-            last_right_click_time = now
 
-        # Swipe for Alt-Tab (simple)
-        if swipe_start_x is None:
-            swipe_start_x = ix
-        direction = gestures.swipe_direction(swipe_start_x, ix, config.SWIPE_THRESHOLD)
-        if direction:
-            actions.alt_tab()
-            swipe_start_x = None
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--mode',choices=['auto','swipes','mouse','core'],default='auto')
+    parser.add_argument('--camera',type=int)
+    parser.add_argument('--live',action='store_true',help='Start with desktop controls enabled')
+    parser.add_argument('--check',action='store_true',help='Check the model without using the webcam')
+    args = parser.parse_args()
+    import cv2 as cv
+    import mediapipe as mp
+    import numpy as np
+    from mediapipe.tasks.python import vision
+    options = vision.HandLandmarkerOptions(
+        base_options=mp.tasks.BaseOptions(model_asset_buffer=model_bytes()),
+        running_mode=vision.RunningMode.VIDEO,num_hands=2,
+        min_hand_detection_confidence=.65,min_tracking_confidence=.65)
+    with vision.HandLandmarker.create_from_options(options) as detector:
+        if args.check:
+            image = mp.Image(image_format=mp.ImageFormat.SRGB,data=np.zeros((320,480,3),dtype=np.uint8))
+            detector.detect_for_video(image,1)
+            print("Hand model ready")
+        else:
+            preview(cv,mp,detector,args)
 
-    cv2.putText(frame, "ESC to quit", (10, 30),
-                cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
-    cv2.imshow("Gesture Control", frame)
 
-    if cv2.waitKey(1) & 0xFF == 27:
-        break
-
-cap.release()
-cv2.destroyAllWindows()
-  
+if __name__=='__main__':
+    main()

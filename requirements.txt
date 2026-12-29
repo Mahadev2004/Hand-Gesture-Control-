@@ -1,4 +1,6 @@
-
-opencv-python
-mediapipe
-pyautogui
+mediapipe==0.10.35
+opencv-contrib-python>=4.10,<5
+numpy>=1.26,<3
+Pillow>=10
+pywin32>=306; sys_platform=="win32"
+PyAutoGUI>=0.9.54; sys_platform!="win32"
